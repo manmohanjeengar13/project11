@@ -147,40 +147,37 @@ class DiscordScraper:
                         if emoji:
                             reaction_summaries.append({"emoji": emoji, "count": int(count or 0)})
                     content_media_urls = extract_media_urls_from_text(raw_content)
-                    has_embed_payload = bool(source_embeds)
-                    has_embed_media = any(
-                        (embed.image and embed.image.url)
-                        or (embed.thumbnail and embed.thumbnail.url)
-                        or (embed.video and embed.video.url)
-                        for embed in message.embeds
+                    # FIX: always enqueue every message — the old condition
+                    # `if content or system_content or has_media or ...` would
+                    # silently drop messages that existed but had none of those
+                    # fields (e.g. a message that was purely an embed with no
+                    # text, no downloadable media, and no attachments). Every
+                    # message that Discord gives us must appear in the backup.
+                    text = build_backup_message_text(
+                        author,
+                        content,
+                        source_embeds=source_embeds,
+                        sticker_names=sticker_names,
+                        reactions=reaction_summaries,
+                        system_content=system_content,
                     )
-                    has_media = bool(message.attachments) or has_embed_media or bool(content_media_urls)
-                    if content or system_content or has_media or has_embed_payload or sticker_names or reaction_summaries:
-                        text = build_backup_message_text(
-                            author,
-                            content,
-                            source_embeds=source_embeds,
-                            sticker_names=sticker_names,
-                            reactions=reaction_summaries,
-                            system_content=system_content,
-                        )
-                        append_queue_event(
-                            {
-                                "type": "message",
-                                "server_name": self.server_name,
-                                "source_guild_id": self.guild_id,
-                                "source_channel_id": source_channel.id,
-                                "source_channel_name": source_channel.name,
-                                "source_message_id": message.id,
-                                "source_author": author,
-                                "source_created_at": message.created_at.isoformat() if getattr(message, "created_at", None) else None,
-                                "source_embeds": source_embeds,
-                                "source_reactions": reaction_summaries,
-                                "dest_channel_name": safe_channel_name(source_channel.name),
-                                "text": text,
-                            }
-                        )
-                        message_count += 1
+                    append_queue_event(
+                        {
+                            "type": "message",
+                            "server_name": self.server_name,
+                            "source_guild_id": self.guild_id,
+                            "source_channel_id": source_channel.id,
+                            "source_channel_name": source_channel.name,
+                            "source_message_id": message.id,
+                            "source_author": author,
+                            "source_created_at": message.created_at.isoformat() if getattr(message, "created_at", None) else None,
+                            "source_embeds": source_embeds,
+                            "source_reactions": reaction_summaries,
+                            "dest_channel_name": safe_channel_name(source_channel.name),
+                            "text": text,
+                        }
+                    )
+                    message_count += 1
 
                     for attachment in message.attachments:
                         if attachment.id in uploaded_attachment_ids:

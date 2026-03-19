@@ -22,10 +22,17 @@ def trim_candidate_url(url: str) -> str:
 
 
 def is_media_url(url: str) -> bool:
+    """True for URLs that point to a downloadable media file (image/video/audio)."""
     parsed = urlparse(str(url or ""))
     host = (parsed.netloc or "").lower()
     suffix = Path(parsed.path).suffix.lower()
     return host in MEDIA_HOSTS or suffix in MEDIA_EXTENSIONS
+
+
+def is_any_url(url: str) -> bool:
+    """True for any well-formed http/https URL."""
+    parsed = urlparse(str(url or ""))
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
 def infer_media_type_from_url(url: str) -> str:
@@ -40,11 +47,32 @@ def infer_media_type_from_url(url: str) -> str:
 
 
 def extract_media_urls_from_text(text: str) -> list[str]:
+    """
+    Extract downloadable media URLs (Discord CDN, images, video, audio) from text.
+    Used when deciding which inline URLs to download and re-upload as files.
+    Only captures actual media — not plain web links.
+    """
     seen: set[str] = set()
     urls: list[str] = []
     for match in MEDIA_URL_PATTERN.findall(str(text or "")):
         url = trim_candidate_url(match)
         if not url or url in seen or not is_media_url(url):
+            continue
+        seen.add(url)
+        urls.append(url)
+    return urls
+
+
+def extract_all_urls_from_text(text: str) -> list[str]:
+    """
+    Extract ALL http/https URLs from text (used for logging/recording all links
+    that appeared in a message, not just downloadable media).
+    """
+    seen: set[str] = set()
+    urls: list[str] = []
+    for match in MEDIA_URL_PATTERN.findall(str(text or "")):
+        url = trim_candidate_url(match)
+        if not url or url in seen or not is_any_url(url):
             continue
         seen.add(url)
         urls.append(url)

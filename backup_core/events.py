@@ -222,6 +222,12 @@ def build_backup_message_text(
     if sticker_summary:
         blocks.append(sticker_summary)
 
+    # Always include embed text summary so no content is lost even if
+    # the embed reconstruction in upload.py later fails or is filtered.
+    embed_summary = render_embed_summary(source_embeds)
+    if embed_summary:
+        blocks.append(embed_summary)
+
     reaction_summary = render_reaction_summary(reactions)
     if reaction_summary:
         blocks.append(reaction_summary)
@@ -236,6 +242,9 @@ def build_backup_message_text(
     return normalize_backup_text(base)
 
 
+# NOTE: strip_rendered_embed_summaries is kept for reference but is NO LONGER
+# called from sanitize_message_text. Removing that stripping was the core fix —
+# embed text content is now always preserved in the backup.
 def strip_rendered_embed_summaries(text: str) -> str:
     paragraphs = [part.strip() for part in str(text or "").split("\n\n")]
     kept = [part for part in paragraphs if part and not part.startswith("[Embed ")]
@@ -247,11 +256,13 @@ def sanitize_message_text(
     related_file_events: Optional[list[dict[str, Any]]] = None,
     source_embeds: Optional[list[dict[str, Any]]] = None,
 ) -> str:
+    # FIX: previously this called strip_rendered_embed_summaries when
+    # source_embeds was present, which silently deleted all embed text
+    # content (titles, descriptions, fields, URLs) from text-only embeds
+    # like link previews. Now we simply normalize and keep everything.
     _ = related_file_events
-    normalized = normalize_backup_text(str(text or ""))
-    if source_embeds:
-        return strip_rendered_embed_summaries(normalized)
-    return normalized
+    _ = source_embeds
+    return normalize_backup_text(str(text or ""))
 
 
 def split_backup_message_text(text: str, limit: int = 2000) -> list[str]:

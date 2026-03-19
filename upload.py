@@ -847,7 +847,13 @@ async def main():
                                 related_file_events,
                                 event.get("source_embeds"),
                             )
-                            if text or prepared_files:
+                            # FIX: never skip a message event — always upload.
+                            # A message with no text/files is still a real message
+                            # (pure embed, system event). Use author as placeholder.
+                            if not text and not prepared_files:
+                                _author = event.get("source_author") or "Unknown"
+                                text = f"**{_author}**"
+                            if True:  # was: if text or prepared_files
                                 logger.info(
                                     f"Uploading message bundle for {event_label} "
                                     f"with {len(prepared_files)} media file(s)"
