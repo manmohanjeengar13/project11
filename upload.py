@@ -734,7 +734,7 @@ async def main():
         while True:
             try:
                 await wait_while_paused()
-                pending_events = load_pending_events()
+                pending_events = load_pending_events(limit=2000)
                 progressed = bool(pending_events)
                 handled_event_ids: set[str] = set()
                 for event in pending_events:
@@ -979,7 +979,12 @@ async def main():
                     except Exception:
                         logger.exception(f"Unhandled event failure for {event_label}")
 
-                if progressed:
+                # Only count as idle when the DB truly has nothing queued.
+                # Previously idle_loops incremented whenever the 100-event
+                # batch came back empty, but that could happen mid-run when
+                # all remaining events were file-type and temporarily
+                # unresolvable, causing the uploader to think it was done.
+                if pending_events:
                     idle_loops = 0
                 else:
                     idle_loops += 1

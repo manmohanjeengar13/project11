@@ -35,6 +35,9 @@ class DiscordScraper:
         self.session: Optional[aiohttp.ClientSession] = None
 
     def setup_client(self):
+        # discord.py-self (self-bot library) does not use Intents the same way
+        # as discord.py — calling discord.Intents causes AttributeError.
+        # The self-bot library receives all content by default as a user client.
         self.client = discord.Client()
 
         @self.client.event
@@ -96,15 +99,49 @@ class DiscordScraper:
         if not guild:
             raise Exception(f"Guild {self.guild_id} not found")
 
-        text_channels = [c for c in guild.channels if isinstance(c, discord.TextChannel)]
+        # FIX: scrape every channel type that can contain messages — not just
+        # TextChannel. This includes threads (active and archived), voice channels
+        # with text chat, forum channel posts, and stage channels.
         skip_channel_ids = set(self.server_config.get("skip_channels", []) or [])
-        text_channels = [c for c in text_channels if c.id not in skip_channel_ids]
+
+        scrapeable_types = (
+            discord.TextChannel,
+            discord.VoiceChannel,
+            discord.StageChannel,
+        )
+        text_channels = [
+            c for c in guild.channels
+            if isinstance(c, scrapeable_types) and c.id not in skip_channel_ids
+        ]
+
+        # Also collect all active threads across every text/forum channel
+        all_threads: list = []
+        for channel in guild.channels:
+            if channel.id in skip_channel_ids:
+                continue
+            if isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
+                try:
+                    for thread in channel.threads:
+                        if thread.id not in skip_channel_ids:
+                            all_threads.append(thread)
+                except Exception:
+                    pass
+            # Fetch archived threads too — these are NOT in channel.threads
+            if isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
+                try:
+                    async for thread in channel.archived_threads(limit=None):
+                        if thread.id not in skip_channel_ids:
+                            all_threads.append(thread)
+                except Exception:
+                    pass
+
+        all_scrapeable = list(text_channels) + all_threads
 
         tracking = load_scrape_tracking()
-        logger.info(f"[{self.server_name}] Scraping messages from {len(text_channels)} channels...")
+        logger.info(f"[{self.server_name}] Scraping messages from {len(all_scrapeable)} channels/threads...")
 
-        for idx, source_channel in enumerate(text_channels, 1):
-            logger.info(f"[{self.server_name}] [{idx}/{len(text_channels)}] #{source_channel.name}...")
+        for idx, source_channel in enumerate(all_scrapeable, 1):
+            logger.info(f"[{self.server_name}] [{idx}/{len(all_scrapeable)}] #{source_channel.name}...")
             try:
                 tracking_key = get_channel_tracking_key(self.server_name, source_channel.id)
                 channel_tracking = tracking.get(tracking_key)
@@ -132,7 +169,10 @@ class DiscordScraper:
 
                     author = str(message.author) if message.author else "Unknown"
                     raw_content = message.content or ""
-                    content = getattr(message, "clean_content", None) or raw_content
+                    # FIX: use raw_content always — clean_content strips @everyone, @here,
+                    # role/user/channel mentions, replacing them with sanitized text.
+                    # We want the exact original text the user typed, nothing altered.
+                    content = raw_content
                     system_content = getattr(message, "system_content", "") or ""
                     source_embeds = [e.to_dict() for e in (message.embeds or [])] if getattr(message, "embeds", None) else []
                     sticker_names = [
