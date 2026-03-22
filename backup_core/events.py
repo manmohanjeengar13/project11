@@ -133,6 +133,12 @@ def hydrate_event_row(row: Any) -> Optional[dict[str, Any]]:
     return payload
 
 
+def _is_valid_url(url: str) -> bool:
+    """Only allow proper http/https URLs — reject placeholders like '...' or empty strings."""
+    s = str(url or "").strip()
+    return s.startswith("http://") or s.startswith("https://")
+
+
 def render_embed_summary(source_embeds: Optional[list[dict[str, Any]]]) -> str:
     blocks: list[str] = []
     for idx, embed in enumerate(source_embeds or [], start=1):
@@ -154,8 +160,10 @@ def render_embed_summary(source_embeds: Optional[list[dict[str, Any]]]) -> str:
             lines.append(f"Title: {title}")
         if description:
             lines.append(f"Description: {description}")
-        if url:
-            lines.append(f"URL: {url}")
+        # Only include URL if it is a valid http/https URL — malformed URLs
+        # like "..." cause Discord to reject the entire message with a 400.
+        if url and _is_valid_url(url):
+            lines.append(f"URL: <{url}>")
         if provider_name:
             lines.append(f"Provider: {provider_name}")
         for field in fields:

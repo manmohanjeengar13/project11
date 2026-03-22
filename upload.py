@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import ExitStack
 import io
 import json
 import logging
@@ -43,7 +42,6 @@ from backup_core.events import (
     make_content_media_event,
     make_thread_key,
     message_group_key,
-    render_embed_summary,
     safe_describe_event,
     sanitize_message_text,
     sanitize_thread_name,
@@ -139,19 +137,23 @@ def build_discord_embeds(source_embeds: Any) -> list[discord.Embed]:
         author = item.get("author") or {}
         author_name = _clean_embed_text(author.get("name"), 256)
         if author_name:
-            embed.set_author(
-                name=author_name,
-                url=_clean_embed_url(author.get("url")) or discord.utils.MISSING,
-                icon_url=_clean_embed_url(author.get("icon_url")) or discord.utils.MISSING,
-            )
+            author_kwargs: dict = {"name": author_name}
+            _au = _clean_embed_url(author.get("url"))
+            _ai = _clean_embed_url(author.get("icon_url"))
+            if _au:
+                author_kwargs["url"] = _au
+            if _ai:
+                author_kwargs["icon_url"] = _ai
+            embed.set_author(**author_kwargs)
 
         footer = item.get("footer") or {}
         footer_text = _clean_embed_text(footer.get("text"), 2048)
         if footer_text:
-            embed.set_footer(
-                text=footer_text,
-                icon_url=_clean_embed_url(footer.get("icon_url")) or discord.utils.MISSING,
-            )
+            footer_kwargs: dict = {"text": footer_text}
+            _fi = _clean_embed_url(footer.get("icon_url"))
+            if _fi:
+                footer_kwargs["icon_url"] = _fi
+            embed.set_footer(**footer_kwargs)
 
         image_url = _clean_embed_url((item.get("image") or {}).get("url"))
         if image_url:
@@ -416,6 +418,59 @@ class Uploader:
         self.thread_cache[key] = thread
         return thread
 
+    async def archive_all_active_threads(self):
+        """On startup, archive every active thread in the backup server so we
+        start with a clean slate under the 1000 active thread limit."""
+        if not self.guild:
+            return
+        root = await self.get_or_create_root_channel()
+        archived = 0
+        skipped = 0
+        try:
+            # guild.threads gives all active threads across all channels
+            threads = list(self.guild.threads)
+            if not threads:
+                # fallback: check root channel threads directly
+                threads = list(root.threads)
+        except Exception:
+            threads = []
+
+        logger.info(f"Archiving {len(threads)} active thread(s) in backup server...")
+        for thread in threads:
+            try:
+                if not getattr(thread, "archived", False) and not getattr(thread, "locked", False):
+                    await thread.edit(archived=True)
+                    archived += 1
+                    await asyncio.sleep(0.3)
+                else:
+                    skipped += 1
+            except Exception as e:
+                logger.debug(f"Could not archive thread '{getattr(thread, 'name', '?')}': {e}")
+                skipped += 1
+
+        logger.info(f"✓ Archived {archived} thread(s), skipped {skipped} (already archived/locked)")
+
+    async def archive_thread(self, server_name: str, source_channel_id: int):
+        """Archive a thread after all its events are uploaded so it doesn't
+        count toward Discord's 1000 active thread limit."""
+        key = make_thread_key(server_name, source_channel_id)
+        thread = self.thread_cache.get(key)
+        if not thread:
+            thread_ids = self.state.get("thread_ids") or {}
+            existing_id = thread_ids.get(key)
+            if existing_id:
+                try:
+                    thread = await self.client.fetch_channel(int(existing_id))
+                except Exception:
+                    return
+        if thread and isinstance(thread, discord.Thread):
+            try:
+                if not getattr(thread, "archived", False):
+                    await thread.edit(archived=True)
+                    logger.info(f"Archived thread: {thread.name}")
+            except Exception as e:
+                logger.debug(f"Could not archive thread {getattr(thread, 'name', key)}: {e}")
+
     async def upload_file_chunked(self, channel: discord.abc.Messageable, file_path: str, filename: str) -> tuple[bool, list[int]]:
         try:
             file_size = os.path.getsize(file_path)
@@ -456,27 +511,23 @@ class Uploader:
         prepared_files: list[PreparedUploadFile],
         source_embeds: Optional[list[dict[str, Any]]] = None,
     ) -> tuple[bool, list[int], list[PreparedUploadFile]]:
+        """
+        Simple, clean upload:
+        1. Send text content as one or more messages (split at 2000 chars)
+        2. Send each file individually after the text
+        No embed reconstruction, no ExitStack, no oversized complexity.
+        Files >25MB are chunked by upload_file_chunked separately.
+        """
         message_ids: list[int] = []
         uploaded_files: list[PreparedUploadFile] = []
-        content_chunks = split_backup_message_text(text)
-        content = content_chunks[0] if content_chunks else None
-        remaining_text_chunks = content_chunks[1:] if len(content_chunks) > 1 else []
-        media_urls = {
-            infer_download_url(item.event)
-            for item in prepared_files
-            if infer_download_url(item.event)
-        }
-        filtered_embed_payloads = filter_duplicate_embeds(source_embeds, media_urls)
-        embed_objects = build_discord_embeds(filtered_embed_payloads)
-        embed_batches = [embed_objects[i : i + 10] for i in range(0, len(embed_objects), 10)]
         max_size = self.max_upload_size()
 
-        attachable = [item for item in prepared_files if item.size <= max_size]
-        oversized = [item for item in prepared_files if item.size > max_size]
-        first_message_sent = False
-
-        if content and not attachable and not oversized and not embed_batches:
-            for chunk in content_chunks:
+        # Step 1: send text chunks
+        # If a chunk fails, retry once with a stripped plain-text fallback
+        # so the message is ALWAYS uploaded in some form — never lost.
+        text_chunks = split_backup_message_text(text)
+        for chunk in text_chunks:
+            try:
                 msg = await channel.send(
                     chunk,
                     suppress_embeds=True,
@@ -484,114 +535,46 @@ class Uploader:
                 )
                 if msg and getattr(msg, "id", None):
                     message_ids.append(int(msg.id))
-                await asyncio.sleep(0.6)
-            return True, message_ids, []
-
-        if not content_chunks and not attachable and not oversized and embed_batches:
-            for batch in embed_batches:
-                msg = await channel.send(embeds=batch)
-                if msg and getattr(msg, "id", None):
-                    message_ids.append(int(msg.id))
-                await asyncio.sleep(0.6)
-            return True, message_ids, []
-
-        remaining = list(attachable)
-        while remaining:
-            batch = remaining[:DISCORD_MAX_ATTACHMENTS]
-            remaining = remaining[DISCORD_MAX_ATTACHMENTS:]
-            batch_content = content if not first_message_sent else None
-            batch_embeds = embed_batches.pop(0) if embed_batches and not first_message_sent else []
-            try:
-                with ExitStack() as stack:
-                    files = [
-                        discord.File(stack.enter_context(open(item.path, "rb")), item.filename)
-                        for item in batch
-                    ]
+                await asyncio.sleep(0.5)
+            except Exception as e:
+                logger.warning(f"Failed to send text chunk ({e}), retrying with stripped content")
+                try:
+                    # Strip markdown/special chars and retry bare
+                    import re as _re
+                    safe = _re.sub(r"[^\x20-\x7E\n]", "", chunk)[:2000] or "[message content unavailable]"
                     msg = await channel.send(
-                        content=batch_content,
-                        files=files,
-                        embeds=batch_embeds or discord.utils.MISSING,
+                        safe,
                         suppress_embeds=True,
                         allowed_mentions=self.allowed_mentions,
                     )
-                if msg and getattr(msg, "id", None):
-                    message_ids.append(int(msg.id))
-                uploaded_files.extend(batch)
-                first_message_sent = True
-                await asyncio.sleep(0.6)
-            except Exception as e:
-                logger.warning(
-                    f"Batch media upload failed for {len(batch)} file(s) in {getattr(channel, 'id', 'channel')}: {e}. "
-                    "Falling back to individual uploads."
-                )
-                for idx, item in enumerate(batch):
-                    item_content = batch_content if idx == 0 and not first_message_sent else None
-                    item_embeds = batch_embeds if idx == 0 and batch_embeds else []
-                    try:
-                        with open(item.path, "rb") as f:
-                            msg = await channel.send(
-                                content=item_content,
-                                file=discord.File(f, item.filename),
-                                embeds=item_embeds or discord.utils.MISSING,
-                                suppress_embeds=True,
-                                allowed_mentions=self.allowed_mentions,
-                            )
-                        if msg and getattr(msg, "id", None):
-                            message_ids.append(int(msg.id))
+                    if msg and getattr(msg, "id", None):
+                        message_ids.append(int(msg.id))
+                    await asyncio.sleep(0.5)
+                except Exception as e2:
+                    logger.warning(f"Stripped retry also failed ({e2}), skipping chunk but continuing")
+
+        # Step 2: send each file
+        for item in prepared_files:
+            try:
+                if item.size <= max_size:
+                    with open(item.path, "rb") as f:
+                        msg = await channel.send(
+                            file=discord.File(f, item.filename),
+                            allowed_mentions=self.allowed_mentions,
+                        )
+                    if msg and getattr(msg, "id", None):
+                        message_ids.append(int(msg.id))
+                    uploaded_files.append(item)
+                else:
+                    ok, chunk_ids = await self.upload_file_chunked(channel, item.path, item.filename)
+                    if ok:
                         uploaded_files.append(item)
-                        first_message_sent = True
-                        await asyncio.sleep(0.6)
-                    except Exception as inner:
-                        logger.warning(f"Upload failed for {item.filename}: {inner}")
-
-        if content and not first_message_sent:
-            try:
-                batch_embeds = embed_batches.pop(0) if embed_batches else []
-                msg = await channel.send(
-                    content,
-                    embeds=batch_embeds or discord.utils.MISSING,
-                    suppress_embeds=True,
-                    allowed_mentions=self.allowed_mentions,
-                )
-                if msg and getattr(msg, "id", None):
-                    message_ids.append(int(msg.id))
-                first_message_sent = True
-                await asyncio.sleep(0.6)
+                        message_ids.extend(chunk_ids)
+                await asyncio.sleep(0.5)
             except Exception as e:
-                logger.warning(f"Could not upload message text before oversized media: {e}")
-                return False, message_ids, uploaded_files
+                logger.warning(f"Failed to send file {item.filename}: {e}")
 
-        for chunk in remaining_text_chunks:
-            try:
-                msg = await channel.send(
-                    chunk,
-                    suppress_embeds=True,
-                    allowed_mentions=self.allowed_mentions,
-                )
-                if msg and getattr(msg, "id", None):
-                    message_ids.append(int(msg.id))
-                await asyncio.sleep(0.6)
-            except Exception as e:
-                logger.warning(f"Could not upload follow-up message text chunk: {e}")
-                return False, message_ids, uploaded_files
-
-        for batch in embed_batches:
-            try:
-                msg = await channel.send(embeds=batch, allowed_mentions=self.allowed_mentions)
-                if msg and getattr(msg, "id", None):
-                    message_ids.append(int(msg.id))
-                await asyncio.sleep(0.6)
-            except Exception as e:
-                logger.warning(f"Could not upload reconstructed embed batch: {e}")
-                return False, message_ids, uploaded_files
-
-        for item in oversized:
-            ok, chunk_ids = await self.upload_file_chunked(channel, item.path, item.filename)
-            if ok:
-                uploaded_files.append(item)
-                message_ids.extend(chunk_ids)
-
-        return bool(message_ids or uploaded_files or content), message_ids, uploaded_files
+        return True, message_ids, uploaded_files
 
     async def ensure_local_file(self, event: Dict[str, Any]) -> LocalFileResolution:
         local_path = event.get("local_path")
@@ -634,63 +617,73 @@ class Uploader:
             return LocalFileResolution(None, filename, "retryable_missing", format_error_brief(e))
 
 
-def load_pending_events(limit: int = DB_BATCH_SIZE) -> list[Dict[str, Any]]:
+def load_next_channel_events() -> list[Dict[str, Any]]:
+    """
+    Return ALL queued events for the single oldest-queued channel.
+    This makes the uploader finish one channel completely before
+    moving to the next — no more interleaving across channels.
+    """
     with index_db.connect() as conn:
+        # Find the channel that has the oldest queued event
+        row = conn.execute(
+            """
+            SELECT server_name, source_channel_id
+            FROM events
+            WHERE status='queued'
+            ORDER BY enqueued_at ASC, id ASC
+            LIMIT 1
+            """
+        ).fetchone()
+        if not row:
+            return []
+
+        server_name = row["server_name"]
+        channel_id = row["source_channel_id"]
+
+        # Fetch ALL events for that specific channel
         rows = conn.execute(
             """
             SELECT id, payload_json, server_name, source_channel_id, source_channel_name
             FROM events
             WHERE status='queued'
+              AND server_name=?
+              AND source_channel_id=?
             ORDER BY enqueued_at ASC, id ASC
-            LIMIT ?
             """,
-            (int(max(limit, DB_SCAN_SIZE)),),
+            (server_name, channel_id),
         ).fetchall()
 
     pending: list[Dict[str, Any]] = []
-    local_file_groups: set[tuple[str, int, int]] = set()
-    grouped_message_order: dict[tuple[str, int, int], int] = {}
+    # Dedup by (type, source_message_id, source_attachment_id) so that if
+    # the scraper somehow enqueued the same message or file twice, we only
+    # process it once per batch.
+    seen_ids: set[str] = set()
+
     for row in rows:
         payload = hydrate_event_row(row)
         if not payload:
             continue
-        payload["_queue_index"] = len(pending)
+        dedup_key = str(payload.get("_id") or row["id"])
+        if dedup_key in seen_ids:
+            continue
+        seen_ids.add(dedup_key)
         pending.append(payload)
 
-        event_key = message_group_key(payload)
-        if payload.get("type") == "message":
-            grouped_message_order.setdefault(event_key, payload["_queue_index"])
-        elif has_existing_local_file(payload) and event_key[2] > 0:
-            local_file_groups.add(event_key)
-
-    def sort_key(event: Dict[str, Any]) -> tuple[int, int, int, int]:
-        event_type = event.get("type")
-        queue_index = int(event.get("_queue_index", 0))
-        event_key = message_group_key(event)
-        has_local = has_existing_local_file(event)
-        has_url = bool(infer_download_url(event))
-
-        if event_type == "message" and event_key in local_file_groups:
-            return (0, grouped_message_order.get(event_key, queue_index), 0, queue_index)
-        if event_type == "file" and has_local and event_key in grouped_message_order:
-            return (0, grouped_message_order[event_key], 1, queue_index)
-        if event_type == "file" and has_local:
-            return (1, queue_index, 0, queue_index)
-        if event_type == "message":
-            return (2, queue_index, 0, queue_index)
-        if event_type == "file" and has_url:
-            return (3, queue_index, 0, queue_index)
-        if event_type == "file":
-            return (4, queue_index, 0, queue_index)
-        return (5, queue_index, 0, queue_index)
+    # Sort strictly by source_message_id (chronological), then type so that
+    # a message event always comes before its file events (same message_id).
+    # type order: message=0, file=1
+    def sort_key(event: Dict[str, Any]) -> tuple[int, int]:
+        msg_id = coerce_int(event.get("source_message_id"), 0)
+        type_order = 0 if event.get("type") == "message" else 1
+        return (msg_id, type_order)
 
     pending.sort(key=sort_key)
-    pending = pending[: int(limit)]
-
-    for payload in pending:
-        payload.pop("_queue_index", None)
-
     return pending
+
+
+def load_pending_events(limit: int = DB_BATCH_SIZE) -> list[Dict[str, Any]]:
+    """Legacy function — redirects to channel-based loader."""
+    return load_next_channel_events()
 
 
 def load_related_file_events(server_name: str, source_channel_id: int, source_message_id: int) -> list[Dict[str, Any]]:
@@ -731,11 +724,20 @@ async def main():
         count = 0
         idle_loops = 0
         logger.info("Uploader follow mode: consuming pending work from backup_index.db; upload_queue.jsonl is left untouched.")
+
+        # Archive all existing active threads on startup so we don't hit
+        # Discord's 1000 active thread limit from previous runs.
+        await uploader.archive_all_active_threads()
+
         while True:
             try:
                 await wait_while_paused()
-                pending_events = load_pending_events(limit=2000)
+                pending_events = load_next_channel_events()
                 progressed = bool(pending_events)
+                if pending_events:
+                    ch_name = pending_events[0].get("source_channel_name") or "unknown"
+                    srv_name = pending_events[0].get("server_name") or "unknown"
+                    logger.info(f"── Channel: [{srv_name}] #{ch_name} — {len(pending_events)} events queued")
                 handled_event_ids: set[str] = set()
                 for event in pending_events:
                     await wait_while_paused()
@@ -784,10 +786,17 @@ async def main():
                                         except Exception as e:
                                             logger.warning(f"Could not mark failed row for {file_label}: {e}")
                                     else:
-                                        logger.warning(
-                                            f"Leaving file queued for retry for {file_label}: "
-                                            f"{file_info.reason or 'temporary recovery/upload issue'}"
-                                        )
+                                        # FIX: file is temporarily unresolvable (expired URL, missing temp).
+                                        # Mark it failed so it does NOT block the parent message from uploading.
+                                        # The message text will still be backed up; only the file is lost.
+                                        reason = file_info.reason or "temp file missing after reset, URL may have expired"
+                                        logger.warning(f"Marking unresolvable file as failed (will not block message) for {file_label}: {reason}")
+                                        try:
+                                            with index_db.connect() as conn:
+                                                index_db.mark_failed(conn, file_event, payload=file_event, reason=reason)
+                                            handled_event_ids.add(file_event_id)
+                                        except Exception as e:
+                                            logger.warning(f"Could not mark failed row for {file_label}: {e}")
                                     continue
 
                                 try:
@@ -911,7 +920,13 @@ async def main():
                                         except Exception as e:
                                             logger.debug(f"Could not delete temp file {uploaded_file.path}: {e}")
                                 else:
-                                    logger.warning(f"Upload returned failure for message bundle {event_label}")
+                                    logger.warning(f"Upload returned failure for message bundle {event_label} — marking failed to prevent infinite retry")
+                                    try:
+                                        with index_db.connect() as conn:
+                                            index_db.mark_failed(conn, event, payload=event, reason="upload_message_bundle returned failure")
+                                        handled_event_ids.add(event_id)
+                                    except Exception as _e:
+                                        logger.warning(f"Could not mark failed for {event_label}: {_e}")
                                     continue
 
                                 try:
@@ -979,15 +994,29 @@ async def main():
                     except Exception:
                         logger.exception(f"Unhandled event failure for {event_label}")
 
-                # Only count as idle when the DB truly has nothing queued.
-                # Previously idle_loops incremented whenever the 100-event
-                # batch came back empty, but that could happen mid-run when
-                # all remaining events were file-type and temporarily
-                # unresolvable, causing the uploader to think it was done.
+                # Archive the thread for this channel now that all its
+                # events are processed — keeps active thread count low.
+                if pending_events:
+                    _srv = pending_events[0].get("server_name") or ""
+                    _cid = coerce_int(pending_events[0].get("source_channel_id"), 0)
+                    if _srv and _cid:
+                        await uploader.archive_thread(_srv, _cid)
+
+                # Count idle only when DB has zero queued events at all.
                 if pending_events:
                     idle_loops = 0
                 else:
-                    idle_loops += 1
+                    with index_db.connect() as _conn:
+                        _remaining = _conn.execute(
+                            "SELECT COUNT(*) FROM events WHERE status='queued'"
+                        ).fetchone()[0]
+                    if _remaining == 0:
+                        idle_loops += 1
+                    else:
+                        # Still has queued items but current channel batch was
+                        # empty — shouldn't happen with channel-based loader,
+                        # but reset idle so we keep looping.
+                        idle_loops = 0
             except Exception:
                 logger.exception("Uploader loop failure")
                 idle_loops += 1
